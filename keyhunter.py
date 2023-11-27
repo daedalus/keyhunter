@@ -52,7 +52,7 @@ def Hash(data):
 
 def EncodeBase58Check(secret):
   hash = Hash(secret)
-  return b58encode(secret + hash[0:4])
+  return b58encode(secret + hash[:4])
 
 ########## end code from pywallet.py ############
 
@@ -122,14 +122,13 @@ def print_results(pks,wif,comp):
 
 
 def main():
-	f = open(filename)
-	pksu = proc(f,0)
-	pksc = proc(f,1)
-	f.close()
-	if wif:
-		print_results(pksu + pksc,wif,0)
-	else:
-		print_results(pksu,wif,0)
-		print_results(pksc,wif,1)
+  with open(filename) as f:
+    pksu = proc(f,0)
+    pksc = proc(f,1)
+  if wif:
+  	print_results(pksu + pksc,wif,0)
+  else:
+  	print_results(pksu,wif,0)
+  	print_results(pksc,wif,1)
 
 main()
