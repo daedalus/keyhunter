@@ -47,7 +47,7 @@ def Hash(data):
 
 def EncodeBase58Check(secret):
     hash = Hash(secret)
-    return b58encode(secret + hash[0:4])
+    return b58encode(secret + hash[:4])
 
 ########## end code from pywallet.py ############
 
