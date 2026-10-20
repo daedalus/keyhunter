@@ -56,12 +56,13 @@ import os
 import shutil
 
 class ProgressBar:
-    def __init__(self, total=None, desc='Scanning'):
+    def __init__(self, total=None, desc='Scanning', initial=0):
         self.total = total
         self.desc = desc
-        self.processed = 0
+        self.processed = initial
         self.start_time = None
         self.last_update = 0
+        self.initial = initial
 
     def __enter__(self):
         self.start_time = time.time()
@@ -90,7 +91,9 @@ class ProgressBar:
 
     def _render(self, force=False):
         elapsed = time.time() - self.start_time
-        speed = self.processed / elapsed if elapsed > 0 else 0
+        # Speed should reflect current session performance, not including skipped bytes
+        session_processed = self.processed - self.initial
+        speed = session_processed / elapsed if elapsed > 0 else 0
         speed_str = f'{self._format_bytes(speed)}/s'
         proc_str = self._format_bytes(self.processed)
         try:
@@ -100,7 +103,8 @@ class ProgressBar:
         if self.total and self.total > 0:
             pct = min(1.0, self.processed / self.total)
             total_str = self._format_bytes(self.total)
-            eta = (self.total - self.processed) / speed if speed > 0 else 0
+            remaining = self.total - self.processed
+            eta = remaining / speed if speed > 0 else 0
             eta_h, rem = divmod(int(eta), 3600)
             eta_m, eta_s = divmod(rem, 60)
             eta_str = f'{eta_h:02d}:{eta_m:02d}:{eta_s:02d}' if eta_h else f'{eta_m:02d}:{eta_s:02d}'
@@ -115,7 +119,26 @@ class ProgressBar:
         sys.stderr.flush()
 
 
-def find_keys(filename):
+def parse_size(size_str):
+    if not size_str:
+        return 0
+    units = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}
+    size_str = size_str.upper().strip()
+    
+    # Try to find which unit is at the end
+    for unit, multiplier in units.items():
+        if size_str.endswith(unit):
+            try:
+                number_part = size_str[:-len(unit)].strip()
+                return int(float(number_part) * multiplier)
+            except ValueError:
+                continue
+    try:
+        return int(size_str)
+    except ValueError:
+        return 0
+
+def find_keys(filename, skip_bytes=0):
     keys = set()
     try:
         with open(filename, 'rb') as f:
@@ -128,7 +151,10 @@ def find_keys(filename):
             total_size = None
 
     with open(filename, "rb") as f:
-        with ProgressBar(total=total_size, desc=f"Scanning {filename}") as pbar:
+        if skip_bytes > 0:
+            f.seek(skip_bytes)
+            
+        with ProgressBar(total=total_size, desc=f"Scanning {filename}", initial=skip_bytes) as pbar:
             # read through target file one block at a time
             while True:
                 data = f.read(readlength)
@@ -155,11 +181,17 @@ def find_keys(filename):
     return keys
 
 def main():
-    if len(sys.argv) != 2:
-        print(f"\nUsage: {{{sys.argv[0]}}} <filename>")
-        exit()
+    import argparse
+    parser = argparse.ArgumentParser(description="Search for Bitcoin private keys in files/devices.")
+    parser.add_argument("filename", help="The file or device to scan")
+    parser.add_argument("--skip", nargs="+", help="Amount of data to skip (e.g. 100 GB, 500 MB, 10 KB)")
+    
+    args = parser.parse_args()
+    
+    skip_val = " ".join(args.skip) if args.skip else "0"
+    skip_bytes = parse_size(skip_val)
 
-    keys = find_keys(sys.argv[1])
+    keys = find_keys(args.filename, skip_bytes=skip_bytes)
     for key in keys:
         print(key)
 
