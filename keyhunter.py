@@ -8,7 +8,7 @@ import sys
 # bytes to read at a time from file (10meg)
 readlength=10*1024*1024
 
-magic = '\x01\x30\x82\x01\x13\x02\x01\x01\x04\x20'
+magic = b'\x01\x30\x82\x01\x13\x02\x01\x01\x04\x20'
 magiclen = len(magic)
 
 
@@ -21,7 +21,7 @@ def b58encode(v):
     """ encode v, which is a string of bytes, to base58.
     """
 
-    long_value = 0L
+    long_value = 0
     for (i, c) in enumerate(v[::-1]):
         long_value += (256**i) * ord(c)
 
@@ -80,12 +80,12 @@ def find_keys(filename):
 
 def main():
     if len(sys.argv) != 2:
-        print "./{0} <filename>".format(sys.argv[0])
+        print(f"\nUsage: {{{sys.argv[0]}}} <filename>")
         exit()
 
     keys = find_keys(sys.argv[1])
     for key in keys:
-        print key
+        print(key)
 
 if __name__ == "__main__":
     main()
