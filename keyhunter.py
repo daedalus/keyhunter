@@ -1,6 +1,7 @@
 #!/usr/bin/python
 
 import binascii
+import glob
 import os
 import hashlib
 import time
@@ -329,10 +330,21 @@ def find_keys(filename, skip_bytes=0):
             keys.add(private_key_to_wif(private_key, compressed))
     return keys
 
+def expand_glob(pattern):
+    """Expand a shell-style glob into matching paths.
+
+    Returns sorted matches, or [pattern] when nothing matches so that
+    a plain path (or a misspelled one) still reaches open() and reports
+    the usual error. Supports ``**`` when the shell-style pattern asks
+    for it.
+    """
+    matches = sorted(glob.glob(pattern, recursive=True))
+    return matches or [pattern]
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(description="Search for Bitcoin private keys in files/devices.")
-    parser.add_argument("filename", help="The file or device to scan")
+    parser.add_argument("filename", help="The file or device to scan (globs are expanded)")
     parser.add_argument("--skip", nargs="+", help="Amount of data to skip (e.g. 100 GB, 500 MB, 10 KB)")
     
     args = parser.parse_args()
@@ -340,9 +352,10 @@ def main():
     skip_val = " ".join(args.skip) if args.skip else "0"
     skip_bytes = parse_size(skip_val)
 
-    keys = find_keys(args.filename, skip_bytes=skip_bytes)
-    for key in keys:
-        print(key)
+    for filename in expand_glob(args.filename):
+        keys = find_keys(filename, skip_bytes=skip_bytes)
+        for key in keys:
+            print(key)
 
 if __name__ == "__main__":
     main()

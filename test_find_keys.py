@@ -1,6 +1,7 @@
-"""Tests for find_keys magic handling (uncompressed/compressed/legacy)."""
+"""Tests for keyhunter helpers (find_keys magic handling, glob expansion)."""
 
 import hashlib
+import os
 import tempfile
 import unittest
 
@@ -83,6 +84,24 @@ class FindKeysMagicTest(unittest.TestCase):
             self.assertEqual(scan(data), {UNCOMPRESSED_WIF})
         finally:
             keyhunter.readlength = original
+
+
+class ExpandGlobTest(unittest.TestCase):
+    def test_expands_matches_sorted(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("b.bin", "a.bin"):
+                open(os.path.join(d, name), "wb").close()
+            self.assertEqual(
+                keyhunter.expand_glob(os.path.join(d, "*.bin")),
+                [os.path.join(d, "a.bin"), os.path.join(d, "b.bin")])
+
+    def test_literal_when_no_match(self):
+        pattern = os.path.join(tempfile.gettempdir(), "keyhunter-*.nothing")
+        self.assertEqual(keyhunter.expand_glob(pattern), [pattern])
+
+    def test_existing_literal_path_passes_through(self):
+        with tempfile.NamedTemporaryFile() as f:
+            self.assertEqual(keyhunter.expand_glob(f.name), [f.name])
 
 
 if __name__ == "__main__":
