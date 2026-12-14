@@ -103,6 +103,16 @@ class ExpandGlobTest(unittest.TestCase):
         with tempfile.NamedTemporaryFile() as f:
             self.assertEqual(keyhunter.expand_glob(f.name), [f.name])
 
+    def test_multiple_patterns_deduplicated(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("a.bin", "b.dat"):
+                open(os.path.join(d, name), "wb").close()
+            patterns = [os.path.join(d, "*.bin"), os.path.join(d, "*.dat"),
+                        os.path.join(d, "a.bin")]
+            self.assertEqual(
+                keyhunter.expand_glob(patterns),
+                [os.path.join(d, "a.bin"), os.path.join(d, "b.dat")])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -330,25 +330,36 @@ def find_keys(filename, skip_bytes=0):
             keys.add(private_key_to_wif(private_key, compressed))
     return keys
 
-def expand_glob(pattern):
-    """Expand a shell-style glob into matching paths.
+def expand_glob(patterns):
+    """Expand shell-style globs into matching paths.
 
-    Returns sorted matches, or [pattern] when nothing matches so that
-    a plain path (or a misspelled one) still reaches open() and reports
-    the usual error. Supports ``**`` when the shell-style pattern asks
-    for it.
+    `patterns` may be a single pattern or an iterable of them (a shell
+    may have expanded the glob already, in which case each argument is
+    a plain path). Returns sorted matches, de-duplicated, or the
+    original pattern when nothing matches so that a plain path (or a
+    misspelled one) still reaches open() and reports the usual error.
+    Supports ``**`` when the shell-style pattern asks for it.
     """
-    matches = sorted(glob.glob(pattern, recursive=True))
-    return matches or [pattern]
+    if isinstance(patterns, str):
+        patterns = [patterns]
+    matches = []
+    seen = set()
+    for pattern in patterns:
+        for path in sorted(glob.glob(pattern, recursive=True)) or [pattern]:
+            if path not in seen:
+                seen.add(path)
+                matches.append(path)
+    return matches
 
 def main():
     import argparse
     parser = argparse.ArgumentParser(description="Search for Bitcoin private keys in files/devices.")
-    parser.add_argument("filename", help="The file or device to scan (globs are expanded)")
+    parser.add_argument("filename", nargs="+",
+                        help="Files or devices to scan (globs are expanded)")
     parser.add_argument("--skip", nargs="+", help="Amount of data to skip (e.g. 100 GB, 500 MB, 10 KB)")
-    
+
     args = parser.parse_args()
-    
+
     skip_val = " ".join(args.skip) if args.skip else "0"
     skip_bytes = parse_size(skip_val)
 
