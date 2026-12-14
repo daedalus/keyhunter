@@ -9,8 +9,38 @@ import sys
 # bytes to read at a time from file (10meg)
 readlength=10*1024*1024
 
-magic = b'\x01\x30\x82\x01\x13\x02\x01\x01\x04\x20'
+# SEC1 ECPrivateKey magics: outer SEQUENCE header + version INTEGER (1)
+# + OCTET STRING header for the 32-byte private key. Each entry is
+# (magic, compressed) where `compressed` says whether the encoded
+# public key is compressed, which determines the WIF trailing 0x01 byte:
+#   - legacy wallet.dat-style record: leading 0x01, uncompressed pubkey
+#   - standalone DER, uncompressed pubkey (279 bytes total, SEQUENCE
+#     length 275 encoded as 82 01 13)
+#   - standalone DER, compressed pubkey (214 bytes total, SEQUENCE
+#     length 211 encoded as 81 d3)
+magics = [
+    (b'\x01\x30\x82\x01\x13\x02\x01\x01\x04\x20', False),
+    (b'\x30\x82\x01\x13\x02\x01\x01\x04\x20', False),
+    (b'\x30\x81\xd3\x02\x01\x01\x04\x20', True),
+]
+
+# Kept for backwards compatibility with importers of the old names.
+magic = magics[0][0]
 magiclen = len(magic)
+
+# Length-invariant fallback anchor: version INTEGER (1) + OCTET STRING(32)
+# header. Matches SEC1 keys with any outer length encoding or parameter
+# style (e.g. named-curve parameters instead of explicit ones). The
+# specific magics above are tried first and take precedence at the
+# same offset.
+generic_magic = b'\x02\x01\x01\x04\x20'
+
+# Bytes to rewind at a block boundary so a magic/key split across
+# blocks is rescanned whole in the following block. 512 comfortably
+# covers a whole ECPrivateKey record (279 bytes in the largest known
+# encoding), so the generic fallback also rescans the trailing [1]
+# public-key field used for compression detection.
+_overlap = 512
 
 
 ##### start code from pywallet.py #############
@@ -51,6 +81,78 @@ def EncodeBase58Check(secret):
     return b58encode(secret + hash[:4])
 
 ########## end code from pywallet.py ############
+
+def private_key_to_wif(private_key, compressed):
+    """Encode a 32-byte private key as WIF (base58check).
+
+    Compressed keys carry an extra trailing 0x01 byte before the
+    checksum; uncompressed keys do not. The two forms import as
+    different (compressed vs. uncompressed) addresses.
+    """
+    secret = b"\x80" + private_key + (b"\x01" if compressed else b"")
+    return EncodeBase58Check(secret)
+
+
+def _read_tlv(data, offset):
+    """Parse one DER TLV at `offset`.
+
+    Return (tag, content_start, content_end), or None if the TLV is
+    malformed or extends past the end of `data`.
+    """
+    if offset < 0 or offset + 2 > len(data):
+        return None
+    tag = data[offset]
+    first_len = data[offset + 1]
+    pos = offset + 2
+    if first_len & 0x80:
+        num_len = first_len & 0x7F
+        if num_len == 0 or num_len > 4 or pos + num_len > len(data):
+            return None
+        length = int.from_bytes(data[pos:pos + num_len], 'big')
+        pos += num_len
+    else:
+        length = first_len
+    end = pos + length
+    if end > len(data):
+        return None
+    return tag, pos, end
+
+
+def _detect_compressed(data, offset):
+    """Detect public-key compression after a private key.
+
+    `offset` points just past the 32-byte private-key OCTET STRING in
+    an ECPrivateKey. Walk the following sibling fields: skip the
+    optional [0] parameters, then inspect the optional [1] BIT STRING
+    public key (04 = uncompressed, 02/03 = compressed).
+
+    Return True/False, or None if no usable public key is present.
+    """
+    while offset < len(data):
+        parsed = _read_tlv(data, offset)
+        if parsed is None:
+            return None
+        tag, start, end = parsed
+        if tag == 0xA0:  # [0] parameters
+            offset = end
+            continue
+        if tag == 0xA1:  # [1] public key BIT STRING
+            bit_string = _read_tlv(data, start)
+            if bit_string is None or bit_string[0] != 0x03:
+                return None
+            _, content_start, content_end = bit_string
+            # First content byte is the unused-bits count, then the
+            # public key itself begins with its format prefix.
+            if content_end - content_start >= 2 and data[content_start] == 0:
+                prefix = data[content_start + 1]
+                if prefix == 0x04:
+                    return False
+                if prefix in (0x02, 0x03):
+                    return True
+            return None
+        return None
+    return None
+
 
 import os
 import shutil
@@ -139,7 +241,27 @@ def parse_size(size_str):
         return 0
 
 def find_keys(filename, skip_bytes=0):
-    keys = set()
+    # Candidates keyed by the absolute file offset of the private
+    # key, so an occurrence rescanned after a block-boundary rewind
+    # (or matched by several magics) is resolved once, preferring a
+    # specific/detected compression flag over an unknown one.
+    # Values are [private_key_bytes, compressed-or-None].
+    candidates = {}
+
+    def record_candidate(data, chunk_start, key_offset, compressed):
+        if key_offset + 32 > len(data):
+            # Truncated: either at EOF (not a full key) or split
+            # across blocks (rescanned whole after the rewind below).
+            # Never emit a short, bogus key.
+            return
+        absolute_offset = chunk_start + key_offset
+        private_key = data[key_offset:key_offset + 32]
+        existing = candidates.get(absolute_offset)
+        if existing is None:
+            candidates[absolute_offset] = [private_key, compressed]
+        elif existing[1] is None and compressed is not None:
+            existing[1] = compressed
+
     try:
         with open(filename, 'rb') as f:
             f.seek(0, os.SEEK_END)
@@ -153,31 +275,58 @@ def find_keys(filename, skip_bytes=0):
     with open(filename, "rb") as f:
         if skip_bytes > 0:
             f.seek(skip_bytes)
-            
+
+        file_pos = skip_bytes if skip_bytes > 0 else 0
         with ProgressBar(total=total_size, desc=f"Scanning {filename}", initial=skip_bytes) as pbar:
             # read through target file one block at a time
             while True:
                 data = f.read(readlength)
                 if not data:
                     break
+                chunk_start = file_pos
+                file_pos += len(data)
                 pbar.update(len(data))
 
-                # look in this block for keys
+                # look in this block for keys: specific magics first
+                for pattern, compressed in magics:
+                    pos = 0
+                    while True:
+                        pos = data.find(pattern, pos)
+                        if pos == -1:
+                            break
+                        record_candidate(data, chunk_start,
+                                         pos + len(pattern), compressed)
+                        pos += 1
+
+                # generic fallback for other SEC1 encodings
                 pos = 0
                 while True:
-                    # find the magic number
-                    pos = data.find(magic, pos)
+                    pos = data.find(generic_magic, pos)
                     if pos == -1:
                         break
-                    key_offset = pos + magiclen
-                    key_data = b"\x80" + data[key_offset:key_offset + 32]
-                    keys.add(EncodeBase58Check(key_data))
+                    key_offset = pos + len(generic_magic)
+                    record_candidate(
+                        data, chunk_start, key_offset,
+                        _detect_compressed(data, key_offset + 32))
                     pos += 1
 
                 # are we at the end of the file?
                 if len(data) == readlength:
-                    # make sure we didn't miss any keys at the end of the block
-                    f.seek(f.tell() - (32 + magiclen))
+                    # Make sure we didn't miss any keys at the end of
+                    # the block. Never rewind a whole block or more,
+                    # so scanning always makes forward progress.
+                    file_pos -= min(_overlap, len(data) - 1)
+                    f.seek(file_pos)
+
+    keys = set()
+    for private_key, compressed in candidates.values():
+        if compressed is None:
+            # Public-key encoding unknown (no [1] field): the scalar
+            # alone doesn't determine the address form, so emit both.
+            keys.add(private_key_to_wif(private_key, False))
+            keys.add(private_key_to_wif(private_key, True))
+        else:
+            keys.add(private_key_to_wif(private_key, compressed))
     return keys
 
 def main():
