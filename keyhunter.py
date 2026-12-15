@@ -385,15 +385,27 @@ def main():
     parser.add_argument("filename", nargs="+",
                         help="Files or devices to scan (globs are expanded)")
     parser.add_argument("--skip", nargs="+", help="Amount of data to skip (e.g. 100 GB, 500 MB, 10 KB)")
+    parser.add_argument("-o", "--output",
+                        help="Append found keys to this file as they are found")
 
     args = parser.parse_args()
 
     skip_val = " ".join(args.skip) if args.skip else "0"
     skip_bytes = parse_size(skip_val)
 
-    for filename in expand_glob(args.filename):
-        find_keys(filename, skip_bytes=skip_bytes,
-                  on_key=lambda key: print(key, flush=True))
+    out = open(args.output, "a") if args.output else None
+    try:
+        def report(key):
+            print(key, flush=True)
+            if out is not None:
+                out.write(key + "\n")
+                out.flush()
+
+        for filename in expand_glob(args.filename):
+            find_keys(filename, skip_bytes=skip_bytes, on_key=report)
+    finally:
+        if out is not None:
+            out.close()
 
 if __name__ == "__main__":
     main()
