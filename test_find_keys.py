@@ -85,6 +85,37 @@ class FindKeysMagicTest(unittest.TestCase):
         finally:
             keyhunter.readlength = original
 
+    def test_on_key_reports_while_scanning(self):
+        original = keyhunter.readlength
+        data = UNCOMPRESSED_MAGIC + PRIV + b'\x00' * 4096
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(data)
+            path = f.name
+        updates = []
+        delivered = []
+        real_update = keyhunter.ProgressBar.update
+
+        def recording_update(self, n):
+            updates.append(n)
+            return real_update(self, n)
+
+        try:
+            keyhunter.readlength = 64
+            keyhunter.ProgressBar.update = recording_update
+            try:
+                keys = find_keys(
+                    path, on_key=lambda k: delivered.append((k, len(updates))))
+            finally:
+                keyhunter.ProgressBar.update = real_update
+        finally:
+            keyhunter.readlength = original
+            os.unlink(path)
+
+        self.assertEqual(keys, {UNCOMPRESSED_WIF})
+        self.assertEqual([k for k, _ in delivered], [UNCOMPRESSED_WIF])
+        # The key was reported well before the scan of the file ended.
+        self.assertLess(delivered[0][1], len(updates))
+
 
 class ExpandGlobTest(unittest.TestCase):
     def test_expands_matches_sorted(self):

@@ -241,7 +241,13 @@ def parse_size(size_str):
     except ValueError:
         return 0
 
-def find_keys(filename, skip_bytes=0):
+def find_keys(filename, skip_bytes=0, on_key=None):
+    """Scan `filename` for SEC1 EC private keys.
+
+    Returns the set of WIF keys found. If `on_key` is given, it is
+    called with each WIF as soon as the key is final, so callers can
+    report keys while the scan is still running.
+    """
     # Candidates keyed by the absolute file offset of the private
     # key, so an occurrence rescanned after a block-boundary rewind
     # (or matched by several magics) is resolved once, preferring a
@@ -263,6 +269,31 @@ def find_keys(filename, skip_bytes=0):
         elif existing[1] is None and compressed is not None:
             existing[1] = compressed
 
+    keys = set()
+
+    def emit_wifs(private_key, compressed):
+        if compressed is None:
+            # Public-key encoding unknown (no [1] field): the scalar
+            # alone doesn't determine the address form, so emit both.
+            wifs = (private_key_to_wif(private_key, False),
+                    private_key_to_wif(private_key, True))
+        else:
+            wifs = (private_key_to_wif(private_key, compressed),)
+        for wif in wifs:
+            if wif not in keys:
+                keys.add(wif)
+                if on_key is not None:
+                    on_key(wif)
+
+    def emit_finalized(before_offset):
+        # A candidate at absolute offset X can only be revisited (and
+        # its compression flag refined) by a block containing the
+        # magic that starts before X. Once the scan has moved past X,
+        # no future block can match it again, so its WIF is final.
+        for absolute_offset in [o for o in candidates if o < before_offset]:
+            private_key, compressed = candidates.pop(absolute_offset)
+            emit_wifs(private_key, compressed)
+
     try:
         with open(filename, 'rb') as f:
             f.seek(0, os.SEEK_END)
@@ -281,6 +312,9 @@ def find_keys(filename, skip_bytes=0):
         with ProgressBar(total=total_size, desc=f"Scanning {filename}", initial=skip_bytes) as pbar:
             # read through target file one block at a time
             while True:
+                # Everything before this block can no longer be
+                # rescanned by the overlap rewind: report it now.
+                emit_finalized(file_pos)
                 data = f.read(readlength)
                 if not data:
                     break
@@ -319,15 +353,9 @@ def find_keys(filename, skip_bytes=0):
                     file_pos -= min(_overlap, len(data) - 1)
                     f.seek(file_pos)
 
-    keys = set()
-    for private_key, compressed in candidates.values():
-        if compressed is None:
-            # Public-key encoding unknown (no [1] field): the scalar
-            # alone doesn't determine the address form, so emit both.
-            keys.add(private_key_to_wif(private_key, False))
-            keys.add(private_key_to_wif(private_key, True))
-        else:
-            keys.add(private_key_to_wif(private_key, compressed))
+    # Flush whatever is left (the last block's candidates and any
+    # keys in the final, non-rewound block).
+    emit_finalized(float('inf'))
     return keys
 
 def expand_glob(patterns):
@@ -364,9 +392,8 @@ def main():
     skip_bytes = parse_size(skip_val)
 
     for filename in expand_glob(args.filename):
-        keys = find_keys(filename, skip_bytes=skip_bytes)
-        for key in keys:
-            print(key)
+        find_keys(filename, skip_bytes=skip_bytes,
+                  on_key=lambda key: print(key, flush=True))
 
 if __name__ == "__main__":
     main()
