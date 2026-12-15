@@ -3,14 +3,16 @@
 import binascii
 import glob
 import math
+import mmap
 import os
 import hashlib
 import re
 import time
 import sys
 
-# bytes to read at a time from file (10meg)
-readlength=10*1024*1024
+# Bytes between progress updates: the scan itself is one continuous
+# mmap search, this only bounds how often the progress bar redraws.
+readlength = 10 * 1024 * 1024
 
 # SEC1 ECPrivateKey magics: outer SEQUENCE header + version INTEGER (1)
 # + OCTET STRING header for the 32-byte private key. Each entry is
@@ -44,13 +46,6 @@ _magic_prefixes = sorted(
     ((pattern[:pattern.find(generic_magic)], compressed)
      for pattern, compressed in magics),
     key=lambda entry: len(entry[0]), reverse=True)
-
-# Bytes to rewind at a block boundary so a magic/key split across
-# blocks is rescanned whole in the following block. 512 comfortably
-# covers a whole ECPrivateKey record (279 bytes in the largest known
-# encoding), so the generic fallback also rescans the trailing [1]
-# public-key field used for compression detection.
-_overlap = 512
 
 
 ##### start code from pywallet.py #############
@@ -450,33 +445,6 @@ def find_keys(filename, skip_bytes=0, on_key=None, on_false_positive=None,
     If `stats` is a dict, it is updated in place with this file's
     contribution to `files`, `bytes`, `keys` and `false_positives`.
     """
-    # Candidates keyed by the absolute file offset of the private
-    # key, so an occurrence rescanned after a block-boundary rewind
-    # (or matched by several magics) is resolved once, preferring a
-    # specific/detected compression flag over an unknown one.
-    # Values are [private_key_bytes, compressed-or-None,
-    # public_key-or-None].
-    candidates = {}
-
-    def record_candidate(data, chunk_start, key_offset, compressed,
-                         public_key=None):
-        if key_offset + 32 > len(data):
-            # Truncated: either at EOF (not a full key) or split
-            # across blocks (rescanned whole after the rewind below).
-            # Never emit a short, bogus key.
-            return
-        absolute_offset = chunk_start + key_offset
-        private_key = data[key_offset:key_offset + 32]
-        existing = candidates.get(absolute_offset)
-        if existing is None:
-            candidates[absolute_offset] = [private_key, compressed,
-                                           public_key]
-        else:
-            if existing[1] is None and compressed is not None:
-                existing[1] = compressed
-            if existing[2] is None and public_key is not None:
-                existing[2] = public_key
-
     # WIFs are tracked separately by verdict: the same 32 bytes can
     # show up once in a corrupt record (false positive) and once in a
     # clean one (real key), and neither report should hide the other.
@@ -505,95 +473,82 @@ def find_keys(filename, skip_bytes=0, on_key=None, on_false_positive=None,
                     pbar.clear()
                     on_false_positive(wif, reason)
 
-    def emit_finalized(before_offset):
-        # A candidate at absolute offset X can only be revisited (and
-        # its compression flag refined) by a block containing the
-        # magic that starts before X. Once the scan has moved past X,
-        # no future block can match it again, so its WIF is final.
-        for absolute_offset in [o for o in candidates if o < before_offset]:
-            private_key, compressed, public_key = candidates.pop(
-                absolute_offset)
-            emit_wifs(private_key, compressed, public_key)
-
-    try:
-        with open(filename, 'rb') as f:
-            f.seek(0, os.SEEK_END)
-            total_size = f.tell()
-    except Exception:
-        try:
-            total_size = os.path.getsize(filename)
-        except OSError:
-            total_size = None
-
     with open(filename, "rb") as f:
-        if skip_bytes > 0:
-            f.seek(skip_bytes)
+        f.seek(0, os.SEEK_END)
+        total_size = f.tell()
+        f.seek(0)
+        if total_size > 0:
+            data = mmap.mmap(f.fileno(), total_size, access=mmap.ACCESS_READ)
+        else:
+            data = b''
+        try:
+            # Sequential scan: let the kernel read ahead and drop
+            # pages behind us instead of thrashing the page cache.
+            madvise = getattr(data, 'madvise', None)
+            sequential = getattr(mmap, 'MADV_SEQUENTIAL', None)
+            if madvise is not None and sequential is not None:
+                try:
+                    madvise(sequential)
+                except (OSError, ValueError):
+                    pass
 
-        file_pos = skip_bytes if skip_bytes > 0 else 0
-        pbar = ProgressBar(
-            total=total_size, desc=f"Scanning {filename}",
-            initial=skip_bytes,
-            counters=lambda: (len(keys) + len(false_keys),
-                              len(keys), len(false_keys)))
-        with pbar:
-            # read through target file one block at a time
-            while True:
-                # Everything before this block can no longer be
-                # rescanned by the overlap rewind: report it now.
-                emit_finalized(file_pos)
-                data = f.read(readlength)
-                if not data:
-                    break
-                chunk_start = file_pos
-                file_pos += len(data)
-                pbar.update(len(data))
-
+            pbar = ProgressBar(
+                total=total_size, desc=f"Scanning {filename}",
+                initial=skip_bytes,
+                counters=lambda: (len(keys) + len(false_keys),
+                                  len(keys), len(false_keys)))
+            with pbar:
                 # One pass for the common anchor: every specific magic
-                # ends with it, so this finds every candidate. The
-                # bytes right before the anchor identify the specific
-                # magic (if any), which fixes the compression flag.
-                # Longest prefix first: the legacy magic's prefix ends
-                # with the standalone one.
-                pos = 0
-                while True:
-                    pos = data.find(generic_magic, pos)
-                    if pos == -1:
-                        break
-                    key_offset = pos + len(generic_magic)
-                    compressed = None
-                    for prefix, flag in _magic_prefixes:
-                        if data[pos - len(prefix):pos] == prefix:
-                            compressed = flag
+                # ends with it, so this finds every candidate.
+                pos = skip_bytes
+                window_start = skip_bytes
+                while window_start < total_size:
+                    window_end = min(window_start + readlength, total_size)
+                    # A match must lie entirely inside the searched
+                    # slice, so extend the window by the anchor length
+                    # to catch anchors straddling the edge; `pos`
+                    # keeps it from being processed twice.
+                    search_end = min(window_end + len(generic_magic) - 1,
+                                     total_size)
+                    while True:
+                        anchor = data.find(generic_magic,
+                                           max(pos, window_start),
+                                           search_end)
+                        if anchor == -1:
                             break
-                    public_key = _find_public_key(data, key_offset + 32)
-                    if compressed is None:
-                        compressed = _compression_from_pubkey(public_key)
-                    record_candidate(data, chunk_start, key_offset,
-                                     compressed, public_key)
-                    pos += 1
-
-                # are we at the end of the file?
-                if len(data) == readlength:
-                    # Make sure we didn't miss any keys at the end of
-                    # the block. Never rewind a whole block or more,
-                    # so scanning always makes forward progress.
-                    file_pos -= min(_overlap, len(data) - 1)
-                    f.seek(file_pos)
-
-    # Flush whatever is left (the last block's candidates and any
-    # keys in the final, non-rewound block).
-    emit_finalized(float('inf'))
+                        pos = anchor + 1
+                        key_offset = anchor + len(generic_magic)
+                        if key_offset + 32 > total_size:
+                            # Truncated at EOF: never emit a short,
+                            # bogus key.
+                            continue
+                        # The bytes right before the anchor identify
+                        # the specific magic (if any), which fixes the
+                        # compression flag. Longest prefix first: the
+                        # legacy magic's prefix ends with the
+                        # standalone one.
+                        compressed = None
+                        for prefix, flag in _magic_prefixes:
+                            if data[anchor - len(prefix):anchor] == prefix:
+                                compressed = flag
+                                break
+                        public_key = _find_public_key(data,
+                                                      key_offset + 32)
+                        if compressed is None:
+                            compressed = _compression_from_pubkey(
+                                public_key)
+                        emit_wifs(data[key_offset:key_offset + 32],
+                                  compressed, public_key)
+                    pbar.update(window_end - window_start)
+                    window_start = window_end
+        finally:
+            if isinstance(data, mmap.mmap):
+                data.close()
 
     if stats is not None:
-        # Bytes actually scanned, not counting the skipped prefix and
-        # the overlap re-reads. total_size is exact when known; the
-        # progress counter overcounts by the rewinds if it isn't.
-        if total_size is not None:
-            scanned = max(0, total_size - skip_bytes)
-        else:
-            scanned = max(0, pbar.processed - pbar.initial)
         stats['files'] = stats.get('files', 0) + 1
-        stats['bytes'] = stats.get('bytes', 0) + scanned
+        stats['bytes'] = (stats.get('bytes', 0) +
+                          max(0, total_size - skip_bytes))
         stats['keys'] = stats.get('keys', 0) + len(keys)
         stats['false_positives'] = (stats.get('false_positives', 0) +
                                     len(false_keys))

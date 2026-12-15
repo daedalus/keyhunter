@@ -269,6 +269,17 @@ class MainOutputTest(unittest.TestCase):
 
 
 class StatsTest(unittest.TestCase):
+    def test_empty_file(self):
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            path = f.name
+        stats = {}
+        try:
+            self.assertEqual(find_keys(path, stats=stats), set())
+        finally:
+            os.unlink(path)
+        self.assertEqual(stats['bytes'], 0)
+        self.assertEqual(stats['files'], 1)
+
     def test_stats_accumulate(self):
         data = (UNCOMPRESSED_MAGIC + PRIV + GENERIC_ANCHOR + b'\x00' * 32)
         with tempfile.NamedTemporaryFile(delete=False) as f:
