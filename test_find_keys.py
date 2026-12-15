@@ -2,6 +2,8 @@
 
 import hashlib
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -20,15 +22,43 @@ GENERIC_ANCHOR = b'\x02\x01\x01\x04\x20'
 NAMED_CURVE_PARAMS = b'\xa0\x0a\x06\x08\x2a\x86\x48\xce\x3d\x01\x01\x07'
 
 
+def pubkey_field(public_key):
+    """Encode a public key as the [1] BIT STRING of an ECPrivateKey."""
+    return (b'\xa1' + bytes([len(public_key) + 3]) +
+            b'\x03' + bytes([len(public_key) + 1]) + b'\x00' + public_key)
+
+
 def scan(data):
+    return scan_with_false(data)[0]
+
+
+def scan_with_false(data):
+    false_positives = []
     with tempfile.NamedTemporaryFile(delete=False) as f:
         f.write(data)
         path = f.name
     try:
-        return find_keys(path)
+        keys = find_keys(
+            path,
+            on_false_positive=lambda wif, reason: false_positives.append(wif))
     finally:
         import os
         os.unlink(path)
+    return keys, false_positives
+
+
+def scan_with_reasons(data):
+    reasons = []
+    with tempfile.NamedTemporaryFile(delete=False) as f:
+        f.write(data)
+        path = f.name
+    try:
+        find_keys(path,
+                  on_false_positive=lambda wif, reason: reasons.append(reason))
+    finally:
+        import os
+        os.unlink(path)
+    return reasons
 
 
 class FindKeysMagicTest(unittest.TestCase):
@@ -51,13 +81,15 @@ class FindKeysMagicTest(unittest.TestCase):
         self.assertEqual(scan(data), {COMPRESSED_WIF})
 
     def test_generic_named_curve_uncompressed_pubkey(self):
-        pub = b'\xa1\x44\x03\x42\x00\x04' + b'\x11' * 64
-        data = b'\x30\x69' + GENERIC_ANCHOR + PRIV + NAMED_CURVE_PARAMS + pub
+        pub = keyhunter.derive_public_key(PRIV, False)
+        data = (b'\x30\x69' + GENERIC_ANCHOR + PRIV +
+                NAMED_CURVE_PARAMS + pubkey_field(pub))
         self.assertEqual(scan(data), {UNCOMPRESSED_WIF})
 
     def test_generic_named_curve_compressed_pubkey(self):
-        pub = b'\xa1\x24\x03\x22\x00\x03' + b'\x22' * 32
-        data = b'\x30\x49' + GENERIC_ANCHOR + PRIV + NAMED_CURVE_PARAMS + pub
+        pub = keyhunter.derive_public_key(PRIV, True)
+        data = (b'\x30\x49' + GENERIC_ANCHOR + PRIV +
+                NAMED_CURVE_PARAMS + pubkey_field(pub))
         self.assertEqual(scan(data), {COMPRESSED_WIF})
 
     def test_generic_anchor_without_pubkey_emits_both_forms(self):
@@ -115,6 +147,181 @@ class FindKeysMagicTest(unittest.TestCase):
         self.assertEqual([k for k, _ in delivered], [UNCOMPRESSED_WIF])
         # The key was reported well before the scan of the file ended.
         self.assertLess(delivered[0][1], len(updates))
+
+
+class Secp256k1Test(unittest.TestCase):
+    def test_generator(self):
+        one = (1).to_bytes(32, 'big')
+        self.assertEqual(
+            keyhunter.derive_public_key(one, True).hex(),
+            '0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798')
+        self.assertEqual(
+            keyhunter.derive_public_key(one, False).hex(),
+            '0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817'
+            '98483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8')
+
+    def test_double_generator(self):
+        two = (2).to_bytes(32, 'big')
+        self.assertEqual(
+            keyhunter.derive_public_key(two, True).hex(),
+            '02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5')
+
+    def test_range(self):
+        self.assertFalse(keyhunter._is_valid_private_key(b'\x00' * 32))
+        self.assertTrue(keyhunter._is_valid_private_key(b'\x00' * 31 + b'\x01'))
+        n = keyhunter._SECP256K1_N
+        self.assertFalse(
+            keyhunter._is_valid_private_key(n.to_bytes(32, 'big')))
+        self.assertTrue(
+            keyhunter._is_valid_private_key((n - 1).to_bytes(32, 'big')))
+
+
+class FalsePositiveTest(unittest.TestCase):
+    def test_mismatched_uncompressed_pubkey(self):
+        pub = b'\x04' + b'\x11' * 64
+        data = GENERIC_ANCHOR + PRIV + pubkey_field(pub)
+        self.assertEqual(scan_with_false(data),
+                         (set(), [UNCOMPRESSED_WIF]))
+
+    def test_mismatched_compressed_pubkey(self):
+        pub = b'\x03' + b'\x22' * 32
+        data = GENERIC_ANCHOR + PRIV + pubkey_field(pub)
+        self.assertEqual(scan_with_false(data),
+                         (set(), [COMPRESSED_WIF]))
+
+    def test_zero_scalar_is_false_positive(self):
+        keys, false = scan_with_false(GENERIC_ANCHOR + b'\x00' * 32)
+        self.assertEqual(keys, set())
+        # No magic or public key to disambiguate the encoding: both forms.
+        self.assertEqual(len(false), 2)
+
+    def test_out_of_range_scalar_is_false_positive(self):
+        bad = keyhunter._SECP256K1_N.to_bytes(32, 'big')
+        keys, false = scan_with_false(GENERIC_ANCHOR + bad)
+        self.assertEqual(keys, set())
+        self.assertEqual(len(false), 2)
+
+    def test_matching_pubkey_is_not_false_positive(self):
+        pub = keyhunter.derive_public_key(PRIV, False)
+        data = GENERIC_ANCHOR + PRIV + pubkey_field(pub)
+        self.assertEqual(scan_with_false(data), ({UNCOMPRESSED_WIF}, []))
+
+    def test_rejection_reasons(self):
+        out_of_range = keyhunter._SECP256K1_N.to_bytes(32, 'big')
+        self.assertEqual(
+            scan_with_reasons(GENERIC_ANCHOR + out_of_range),
+            ['private key out of range'] * 2)
+        self.assertEqual(
+            scan_with_reasons(GENERIC_ANCHOR + PRIV + pubkey_field(b'\x04' + b'\x11' * 64)),
+            ['public key mismatch'])
+        self.assertEqual(
+            scan_with_reasons(GENERIC_ANCHOR + b'\x01' * 32),
+            ['low entropy'] * 2)
+
+
+class EntropyTest(unittest.TestCase):
+    def test_shannon_entropy(self):
+        self.assertEqual(keyhunter._shannon_entropy(b''), 0.0)
+        self.assertEqual(keyhunter._shannon_entropy(b'\x00' * 32), 0.0)
+        self.assertEqual(keyhunter._shannon_entropy(b'\xab' * 32), 0.0)
+        self.assertAlmostEqual(
+            keyhunter._shannon_entropy(b'ab' * 16), 1.0)
+        self.assertAlmostEqual(
+            keyhunter._shannon_entropy(bytes(range(32))), 5.0)
+
+    def test_low_entropy_candidate_is_false_positive(self):
+        weak = b'\x01' * 32  # in scalar range, but zero entropy
+        keys, false = scan_with_false(UNCOMPRESSED_MAGIC + weak)
+        self.assertEqual(keys, set())
+        self.assertEqual(false,
+                         [keyhunter.private_key_to_wif(weak, False)])
+
+    def test_low_entropy_key_with_matching_pubkey_is_kept(self):
+        weak = b'\x01' * 32
+        pub = keyhunter.derive_public_key(weak, False)
+        data = GENERIC_ANCHOR + weak + pubkey_field(pub)
+        self.assertEqual(
+            scan(data), {keyhunter.private_key_to_wif(weak, False)})
+
+
+class MainOutputTest(unittest.TestCase):
+    def test_false_positives_go_to_output_false_file(self):
+        pub = b'\x04' + b'\x11' * 64
+        data = GENERIC_ANCHOR + PRIV + pubkey_field(pub)
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, 'blob.bin')
+            out = os.path.join(d, 'found.txt')
+            with open(target, 'wb') as f:
+                f.write(data)
+            result = subprocess.run(
+                [sys.executable, keyhunter.__file__, target, '-o', out],
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn(UNCOMPRESSED_WIF, result.stdout)
+            self.assertIn('Scanned 1 file(s)', result.stderr)
+            self.assertIn('Found 0 key(s) and 1 false positive(s)',
+                          result.stderr)
+            with open(out) as f:
+                self.assertNotIn(UNCOMPRESSED_WIF, f.read())
+            with open(out + '.false') as f:
+                self.assertEqual(f.read().split(), [UNCOMPRESSED_WIF])
+
+
+class StatsTest(unittest.TestCase):
+    def test_stats_accumulate(self):
+        data = (UNCOMPRESSED_MAGIC + PRIV + GENERIC_ANCHOR + b'\x00' * 32)
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(data)
+            path = f.name
+        stats = {}
+        try:
+            find_keys(path, stats=stats)
+        finally:
+            os.unlink(path)
+        self.assertEqual(stats['files'], 1)
+        self.assertEqual(stats['bytes'], len(data))
+        self.assertEqual(stats['keys'], 1)
+        self.assertEqual(stats['false_positives'], 2)
+
+    def test_stats_count_scanned_bytes_after_skip(self):
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(b'\x00' * 1000)
+            path = f.name
+        stats = {}
+        try:
+            find_keys(path, skip_bytes=400, stats=stats)
+        finally:
+            os.unlink(path)
+        self.assertEqual(stats['bytes'], 600)
+
+
+class ParseSizeTest(unittest.TestCase):
+    def test_plain_bytes(self):
+        self.assertEqual(keyhunter.parse_size("0"), 0)
+        self.assertEqual(keyhunter.parse_size("512"), 512)
+
+    def test_single_letter_suffixes(self):
+        self.assertEqual(keyhunter.parse_size("1k"), 1024)
+        self.assertEqual(keyhunter.parse_size("1K"), 1024)
+        self.assertEqual(keyhunter.parse_size("1M"), 1024**2)
+        self.assertEqual(keyhunter.parse_size("1G"), 1024**3)
+        self.assertEqual(keyhunter.parse_size("2g"), 2 * 1024**3)
+        self.assertEqual(keyhunter.parse_size("1T"), 1024**4)
+
+    def test_long_suffixes_and_spaces(self):
+        self.assertEqual(keyhunter.parse_size("10 KB"), 10 * 1024)
+        self.assertEqual(keyhunter.parse_size("100 GB"), 100 * 1024**3)
+        self.assertEqual(keyhunter.parse_size("7mb"), 7 * 1024**2)
+        self.assertEqual(keyhunter.parse_size("1B"), 1)
+
+    def test_fractional(self):
+        self.assertEqual(keyhunter.parse_size("1.5K"), 1536)
+        self.assertEqual(keyhunter.parse_size("0.5G"), 512 * 1024**2)
+
+    def test_invalid(self):
+        self.assertEqual(keyhunter.parse_size(""), 0)
+        self.assertEqual(keyhunter.parse_size("abc"), 0)
+        self.assertEqual(keyhunter.parse_size("1X"), 0)
 
 
 class ExpandGlobTest(unittest.TestCase):

@@ -2,8 +2,10 @@
 
 import binascii
 import glob
+import math
 import os
 import hashlib
+import re
 import time
 import sys
 
@@ -94,6 +96,126 @@ def private_key_to_wif(private_key, compressed):
     return EncodeBase58Check(secret)
 
 
+# secp256k1 domain parameters, used to validate candidates. Pure
+# Python on purpose: the scanner only validates the rare magic-byte
+# hits, so speed doesn't matter and there are no dependencies.
+_SECP256K1_P = 2**256 - 2**32 - 977
+_SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_SECP256K1_G = (
+    0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+    0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8,
+)
+
+
+def _point_add(p, q):
+    if p is None:
+        return q
+    if q is None:
+        return p
+    x1, y1 = p
+    x2, y2 = q
+    if x1 == x2:
+        if (y1 + y2) % _SECP256K1_P == 0:
+            return None
+        lam = 3 * x1 * x1 * pow(2 * y1, -1, _SECP256K1_P) % _SECP256K1_P
+    else:
+        lam = (y2 - y1) * pow(x2 - x1, -1, _SECP256K1_P) % _SECP256K1_P
+    x3 = (lam * lam - x1 - x2) % _SECP256K1_P
+    y3 = (lam * (x1 - x3) - y1) % _SECP256K1_P
+    return x3, y3
+
+
+def _point_mul(k, point=_SECP256K1_G):
+    result = None
+    addend = point
+    while k:
+        if k & 1:
+            result = _point_add(result, addend)
+        addend = _point_add(addend, addend)
+        k >>= 1
+    return result
+
+
+def derive_public_key(private_key, compressed):
+    """Derive the secp256k1 public key for a 32-byte private key.
+
+    Returns the SEC1 encoding: 33 bytes (02/03 prefix) when
+    `compressed`, 65 bytes (04 prefix) otherwise. Returns None for a
+    scalar of zero.
+    """
+    point = _point_mul(int.from_bytes(private_key, 'big'))
+    if point is None:
+        return None
+    x, y = point
+    if compressed:
+        return bytes([0x02 + (y & 1)]) + x.to_bytes(32, 'big')
+    return b'\x04' + x.to_bytes(32, 'big') + y.to_bytes(32, 'big')
+
+
+def _is_valid_private_key(private_key):
+    """True when the scalar is in secp256k1's valid range [1, n-1]."""
+    k = int.from_bytes(private_key, 'big')
+    return 0 < k < _SECP256K1_N
+
+
+# Minimum Shannon entropy (bits per byte) for a 32-byte candidate
+# with no public key to verify against. A real private key is 32
+# uniform random bytes: H ~ 4.88 +/- 0.08, and P(H < 4.0) is under
+# 1e-5, so this threshold essentially never rejects a real key while
+# still discarding degenerate junk (zero/0xff fill, repeated
+# patterns, counters, low-alphabet binary data), all of which sit
+# well below 4.
+_MIN_KEY_ENTROPY = 4.0
+
+
+def _shannon_entropy(data):
+    """Shannon entropy of `data` in bits per byte (0 to 8)."""
+    if not data:
+        return 0.0
+    counts = {}
+    for byte in data:
+        counts[byte] = counts.get(byte, 0) + 1
+    total = len(data)
+    entropy = 0.0
+    for count in counts.values():
+        p = count / total
+        entropy -= p * math.log2(p)
+    return entropy
+
+
+def _rejection_reason(private_key, public_key):
+    """Why a candidate can't be a real secp256k1 key, or None if it can.
+
+    Returns a short human-readable reason: 'private key out of
+    range', 'public key mismatch' or 'low entropy'.
+    """
+    k = int.from_bytes(private_key, 'big')
+    if not 0 < k < _SECP256K1_N:
+        return 'private key out of range'
+    if public_key is not None:
+        # An embedded public key decides: a match proves the key, a
+        # mismatch disproves it, regardless of the entropy.
+        if not _public_key_matches(private_key, public_key):
+            return 'public key mismatch'
+        return None
+    # Without a public key, fall back to entropy: real key material
+    # is uniformly random, false positives tend to be structured.
+    if _shannon_entropy(private_key) < _MIN_KEY_ENTROPY:
+        return 'low entropy'
+    return None
+
+
+def _public_key_matches(private_key, public_key):
+    """True when `public_key` is the one belonging to `private_key`."""
+    if public_key[0] == 0x04:
+        compressed = False
+    elif public_key[0] in (0x02, 0x03):
+        compressed = True
+    else:
+        return False
+    return derive_public_key(private_key, compressed) == public_key
+
+
 def _read_tlv(data, offset):
     """Parse one DER TLV at `offset`.
 
@@ -119,15 +241,14 @@ def _read_tlv(data, offset):
     return tag, pos, end
 
 
-def _detect_compressed(data, offset):
-    """Detect public-key compression after a private key.
+def _find_public_key(data, offset):
+    """Find the public key following a private key in an ECPrivateKey.
 
-    `offset` points just past the 32-byte private-key OCTET STRING in
-    an ECPrivateKey. Walk the following sibling fields: skip the
-    optional [0] parameters, then inspect the optional [1] BIT STRING
-    public key (04 = uncompressed, 02/03 = compressed).
-
-    Return True/False, or None if no usable public key is present.
+    `offset` points just past the 32-byte private-key OCTET STRING.
+    Walk the following sibling fields: skip the optional [0]
+    parameters, then return the contents of the optional [1] BIT
+    STRING public key (04 = uncompressed, 02/03 = compressed), or
+    None if no usable public key is present.
     """
     while offset < len(data):
         parsed = _read_tlv(data, offset)
@@ -145,18 +266,52 @@ def _detect_compressed(data, offset):
             # First content byte is the unused-bits count, then the
             # public key itself begins with its format prefix.
             if content_end - content_start >= 2 and data[content_start] == 0:
-                prefix = data[content_start + 1]
-                if prefix == 0x04:
-                    return False
-                if prefix in (0x02, 0x03):
-                    return True
+                return data[content_start + 1:content_end]
             return None
         return None
     return None
 
 
+def _compression_from_pubkey(public_key):
+    """True for a compressed SEC1 public key, False for uncompressed."""
+    if public_key is None:
+        return None
+    if public_key[0] == 0x04:
+        return False
+    if public_key[0] in (0x02, 0x03):
+        return True
+    return None
+
+
+def _detect_compressed(data, offset):
+    """Detect public-key compression after a private key.
+
+    Return True/False, or None if no usable public key is present.
+    """
+    return _compression_from_pubkey(_find_public_key(data, offset))
+
+
 import os
 import shutil
+
+def _format_bytes(size):
+    for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
+        if abs(size) < 1024.0:
+            return f'{size:.2f} {unit}'
+        size /= 1024.0
+    return f'{size:.2f} PB'
+
+
+def _format_duration(seconds):
+    seconds = int(seconds)
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f'{hours}h{minutes:02d}m{secs:02d}s'
+    if minutes:
+        return f'{minutes}m{secs:02d}s'
+    return f'{secs}s'
+
 
 class ProgressBar:
     def __init__(self, total=None, desc='Scanning', initial=0):
@@ -186,11 +341,7 @@ class ProgressBar:
             self._render()
 
     def _format_bytes(self, size):
-        for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
-            if abs(size) < 1024.0:
-                return f'{size:.2f} {unit}'
-            size /= 1024.0
-        return f'{size:.2f} PB'
+        return _format_bytes(size)
 
     def _render(self, force=False):
         elapsed = time.time() - self.start_time
@@ -222,40 +373,55 @@ class ProgressBar:
         sys.stderr.flush()
 
 
+_SIZE_UNITS = {
+    "": 1, "B": 1,
+    "K": 1024, "KB": 1024,
+    "M": 1024**2, "MB": 1024**2,
+    "G": 1024**3, "GB": 1024**3,
+    "T": 1024**4, "TB": 1024**4,
+}
+
 def parse_size(size_str):
+    """Parse a byte size like ``1024``, ``1k``, ``500 MB`` or ``2G``.
+
+    Suffixes are case-insensitive binary multiples: K/KB = 1024,
+    M/MB = 1024**2, G/GB = 1024**3, T/TB = 1024**4. Returns 0 for
+    empty or unparseable input.
+    """
     if not size_str:
         return 0
-    units = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}
-    size_str = size_str.upper().strip()
-    
-    # Try to find which unit is at the end
-    for unit, multiplier in units.items():
-        if size_str.endswith(unit):
-            try:
-                number_part = size_str[:-len(unit)].strip()
-                return int(float(number_part) * multiplier)
-            except ValueError:
-                continue
-    try:
-        return int(size_str)
-    except ValueError:
+    match = re.fullmatch(r'(\d+(?:\.\d+)?)\s*([KMGT]?B?)',
+                         size_str.strip().upper())
+    if not match:
         return 0
+    number, unit = match.groups()
+    return int(float(number) * _SIZE_UNITS[unit])
 
-def find_keys(filename, skip_bytes=0, on_key=None):
+def find_keys(filename, skip_bytes=0, on_key=None, on_false_positive=None,
+              stats=None):
     """Scan `filename` for SEC1 EC private keys.
 
     Returns the set of WIF keys found. If `on_key` is given, it is
     called with each WIF as soon as the key is final, so callers can
-    report keys while the scan is still running.
+    report keys while the scan is still running. Candidates that can't
+    be a real secp256k1 key (scalar out of range, implausibly low
+    Shannon entropy when there is no public key to check, or an
+    embedded public key that doesn't match the private key) are
+    reported to `on_false_positive` instead, along with the reason.
+
+    If `stats` is a dict, it is updated in place with this file's
+    contribution to `files`, `bytes`, `keys` and `false_positives`.
     """
     # Candidates keyed by the absolute file offset of the private
     # key, so an occurrence rescanned after a block-boundary rewind
     # (or matched by several magics) is resolved once, preferring a
     # specific/detected compression flag over an unknown one.
-    # Values are [private_key_bytes, compressed-or-None].
+    # Values are [private_key_bytes, compressed-or-None,
+    # public_key-or-None].
     candidates = {}
 
-    def record_candidate(data, chunk_start, key_offset, compressed):
+    def record_candidate(data, chunk_start, key_offset, compressed,
+                         public_key=None):
         if key_offset + 32 > len(data):
             # Truncated: either at EOF (not a full key) or split
             # across blocks (rescanned whole after the rewind below).
@@ -265,13 +431,22 @@ def find_keys(filename, skip_bytes=0, on_key=None):
         private_key = data[key_offset:key_offset + 32]
         existing = candidates.get(absolute_offset)
         if existing is None:
-            candidates[absolute_offset] = [private_key, compressed]
-        elif existing[1] is None and compressed is not None:
-            existing[1] = compressed
+            candidates[absolute_offset] = [private_key, compressed,
+                                           public_key]
+        else:
+            if existing[1] is None and compressed is not None:
+                existing[1] = compressed
+            if existing[2] is None and public_key is not None:
+                existing[2] = public_key
 
+    # WIFs are tracked separately by verdict: the same 32 bytes can
+    # show up once in a corrupt record (false positive) and once in a
+    # clean one (real key), and neither report should hide the other.
     keys = set()
+    false_keys = set()
 
-    def emit_wifs(private_key, compressed):
+    def emit_wifs(private_key, compressed, public_key):
+        reason = _rejection_reason(private_key, public_key)
         if compressed is None:
             # Public-key encoding unknown (no [1] field): the scalar
             # alone doesn't determine the address form, so emit both.
@@ -280,10 +455,15 @@ def find_keys(filename, skip_bytes=0, on_key=None):
         else:
             wifs = (private_key_to_wif(private_key, compressed),)
         for wif in wifs:
-            if wif not in keys:
-                keys.add(wif)
-                if on_key is not None:
-                    on_key(wif)
+            if reason is None:
+                if wif not in keys:
+                    keys.add(wif)
+                    if on_key is not None:
+                        on_key(wif)
+            elif wif not in false_keys and wif not in keys:
+                false_keys.add(wif)
+                if on_false_positive is not None:
+                    on_false_positive(wif, reason)
 
     def emit_finalized(before_offset):
         # A candidate at absolute offset X can only be revisited (and
@@ -291,8 +471,9 @@ def find_keys(filename, skip_bytes=0, on_key=None):
         # magic that starts before X. Once the scan has moved past X,
         # no future block can match it again, so its WIF is final.
         for absolute_offset in [o for o in candidates if o < before_offset]:
-            private_key, compressed = candidates.pop(absolute_offset)
-            emit_wifs(private_key, compressed)
+            private_key, compressed, public_key = candidates.pop(
+                absolute_offset)
+            emit_wifs(private_key, compressed, public_key)
 
     try:
         with open(filename, 'rb') as f:
@@ -329,8 +510,10 @@ def find_keys(filename, skip_bytes=0, on_key=None):
                         pos = data.find(pattern, pos)
                         if pos == -1:
                             break
-                        record_candidate(data, chunk_start,
-                                         pos + len(pattern), compressed)
+                        key_offset = pos + len(pattern)
+                        record_candidate(
+                            data, chunk_start, key_offset, compressed,
+                            _find_public_key(data, key_offset + 32))
                         pos += 1
 
                 # generic fallback for other SEC1 encodings
@@ -340,9 +523,10 @@ def find_keys(filename, skip_bytes=0, on_key=None):
                     if pos == -1:
                         break
                     key_offset = pos + len(generic_magic)
+                    public_key = _find_public_key(data, key_offset + 32)
                     record_candidate(
                         data, chunk_start, key_offset,
-                        _detect_compressed(data, key_offset + 32))
+                        _compression_from_pubkey(public_key), public_key)
                     pos += 1
 
                 # are we at the end of the file?
@@ -356,6 +540,20 @@ def find_keys(filename, skip_bytes=0, on_key=None):
     # Flush whatever is left (the last block's candidates and any
     # keys in the final, non-rewound block).
     emit_finalized(float('inf'))
+
+    if stats is not None:
+        # Bytes actually scanned, not counting the skipped prefix and
+        # the overlap re-reads. total_size is exact when known; the
+        # progress counter overcounts by the rewinds if it isn't.
+        if total_size is not None:
+            scanned = max(0, total_size - skip_bytes)
+        else:
+            scanned = max(0, pbar.processed - pbar.initial)
+        stats['files'] = stats.get('files', 0) + 1
+        stats['bytes'] = stats.get('bytes', 0) + scanned
+        stats['keys'] = stats.get('keys', 0) + len(keys)
+        stats['false_positives'] = (stats.get('false_positives', 0) +
+                                    len(false_keys))
     return keys
 
 def expand_glob(patterns):
@@ -384,9 +582,11 @@ def main():
     parser = argparse.ArgumentParser(description="Search for Bitcoin private keys in files/devices.")
     parser.add_argument("filename", nargs="+",
                         help="Files or devices to scan (globs are expanded)")
-    parser.add_argument("--skip", nargs="+", help="Amount of data to skip (e.g. 100 GB, 500 MB, 10 KB)")
+    parser.add_argument("--skip", nargs="+",
+                        help="Amount of data to skip (e.g. 1G, 500M, 10k, or 100 GB)")
     parser.add_argument("-o", "--output",
-                        help="Append found keys to this file as they are found")
+                        help="Append found keys to this file as they are found "
+                             "(rejected candidates go to OUTPUT.false)")
 
     args = parser.parse_args()
 
@@ -394,6 +594,9 @@ def main():
     skip_bytes = parse_size(skip_val)
 
     out = open(args.output, "a") if args.output else None
+    false_out = open(args.output + ".false", "a") if args.output else None
+    stats = {}
+    start_time = time.time()
     try:
         def report(key):
             print(key, flush=True)
@@ -401,11 +604,30 @@ def main():
                 out.write(key + "\n")
                 out.flush()
 
+        def report_false(key, reason):
+            print(f"false positive ({reason}): {key}",
+                  file=sys.stderr, flush=True)
+            if false_out is not None:
+                false_out.write(key + "\n")
+                false_out.flush()
+
         for filename in expand_glob(args.filename):
-            find_keys(filename, skip_bytes=skip_bytes, on_key=report)
+            find_keys(filename, skip_bytes=skip_bytes, on_key=report,
+                      on_false_positive=report_false, stats=stats)
     finally:
         if out is not None:
             out.close()
+        if false_out is not None:
+            false_out.close()
+        elapsed = time.time() - start_time
+        scanned = stats.get('bytes', 0)
+        speed = scanned / elapsed if elapsed > 0 else 0
+        print(f"\nScanned {stats.get('files', 0)} file(s), "
+              f"{_format_bytes(scanned)} in {_format_duration(elapsed)} "
+              f"({_format_bytes(speed)}/s)", file=sys.stderr)
+        print(f"Found {stats.get('keys', 0)} key(s) and "
+              f"{stats.get('false_positives', 0)} false positive(s)",
+              file=sys.stderr)
 
 if __name__ == "__main__":
     main()
