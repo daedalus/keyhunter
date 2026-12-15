@@ -314,13 +314,15 @@ def _format_duration(seconds):
 
 
 class ProgressBar:
-    def __init__(self, total=None, desc='Scanning', initial=0):
+    def __init__(self, total=None, desc='Scanning', initial=0, counters=None):
         self.total = total
         self.desc = desc
         self.processed = initial
         self.start_time = None
         self.last_update = 0
         self.initial = initial
+        self.counters = counters
+        self._last_len = 0
 
     def __enter__(self):
         self.start_time = time.time()
@@ -330,8 +332,22 @@ class ProgressBar:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         self._render(force=True)
-        sys.stderr.write('\n')
-        sys.stderr.flush()
+        if self._last_len:
+            sys.stderr.write('\n')
+            sys.stderr.flush()
+            self._last_len = 0
+
+    def clear(self):
+        """Erase the bar line so other output can be written safely.
+
+        Without this, a key printed to stdout lands at the end of the
+        padded bar line and the next redraw (which starts with \\r)
+        overwrites and cuts it.
+        """
+        if self._last_len:
+            sys.stderr.write('\r' + ' ' * self._last_len + '\r')
+            sys.stderr.flush()
+            self._last_len = 0
 
     def update(self, n):
         self.processed += n
@@ -344,12 +360,22 @@ class ProgressBar:
         return _format_bytes(size)
 
     def _render(self, force=False):
+        if not sys.stderr.isatty():
+            # Not a terminal (log file, pipe): a redrawn bar would
+            # only interleave with the key stream.
+            return
         elapsed = time.time() - self.start_time
         # Speed should reflect current session performance, not including skipped bytes
         session_processed = self.processed - self.initial
         speed = session_processed / elapsed if elapsed > 0 else 0
         speed_str = f'{self._format_bytes(speed)}/s'
         proc_str = self._format_bytes(self.processed)
+        counters_str = ''
+        if self.counters is not None:
+            # F(ound) = every reported WIF, C(onfirmed) = validated
+            # keys, R(ejected) = false positives.
+            found, confirmed, rejected = self.counters()
+            counters_str = f' keys: F{found} C{confirmed} R{rejected}'
         try:
             term_width = shutil.get_terminal_size((80, 20)).columns
         except Exception:
@@ -362,15 +388,20 @@ class ProgressBar:
             eta_h, rem = divmod(int(eta), 3600)
             eta_m, eta_s = divmod(rem, 60)
             eta_str = f'{eta_h:02d}:{eta_m:02d}:{eta_s:02d}' if eta_h else f'{eta_m:02d}:{eta_s:02d}'
-            status = f' {pct*100:5.1f}% [{proc_str}/{total_str}] {speed_str} ETA: {eta_str}'
-            bar_len = max(10, term_width - len(self.desc) - len(status) - 5)
+            status = (f' {pct*100:5.1f}% [{proc_str}/{total_str}] '
+                      f'{speed_str} ETA: {eta_str}')
+            # 6 fixed columns: \r, ': ', '|', '|' and the two spaces.
+            bar_len = max(5, term_width - len(self.desc) - len(status) -
+                          len(counters_str) - 6)
             filled = int(bar_len * pct)
             bar = '█' * filled + '░' * (bar_len - filled)
-            line = f'\r{self.desc}: |{bar}|{status}'
+            line = f'\r{self.desc}: |{bar}|{counters_str}{status}'
         else:
-            line = f'\r{self.desc}: {proc_str} ({speed_str})'
-        sys.stderr.write(line[:term_width].ljust(term_width))
+            line = (f'\r{self.desc}:{counters_str} {proc_str} ({speed_str})')
+        line = line[:term_width].ljust(term_width)
+        sys.stderr.write(line)
         sys.stderr.flush()
+        self._last_len = len(line)
 
 
 _SIZE_UNITS = {
@@ -459,10 +490,12 @@ def find_keys(filename, skip_bytes=0, on_key=None, on_false_positive=None,
                 if wif not in keys:
                     keys.add(wif)
                     if on_key is not None:
+                        pbar.clear()
                         on_key(wif)
             elif wif not in false_keys and wif not in keys:
                 false_keys.add(wif)
                 if on_false_positive is not None:
+                    pbar.clear()
                     on_false_positive(wif, reason)
 
     def emit_finalized(before_offset):
@@ -490,7 +523,12 @@ def find_keys(filename, skip_bytes=0, on_key=None, on_false_positive=None,
             f.seek(skip_bytes)
 
         file_pos = skip_bytes if skip_bytes > 0 else 0
-        with ProgressBar(total=total_size, desc=f"Scanning {filename}", initial=skip_bytes) as pbar:
+        pbar = ProgressBar(
+            total=total_size, desc=f"Scanning {filename}",
+            initial=skip_bytes,
+            counters=lambda: (len(keys) + len(false_keys),
+                              len(keys), len(false_keys)))
+        with pbar:
             # read through target file one block at a time
             while True:
                 # Everything before this block can no longer be

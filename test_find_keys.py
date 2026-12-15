@@ -1,6 +1,7 @@
 """Tests for keyhunter helpers (find_keys magic handling, glob expansion)."""
 
 import hashlib
+import io
 import os
 import subprocess
 import sys
@@ -293,6 +294,67 @@ class StatsTest(unittest.TestCase):
         finally:
             os.unlink(path)
         self.assertEqual(stats['bytes'], 600)
+
+
+class FakeTTY(io.StringIO):
+    def isatty(self):
+        return True
+
+
+class ProgressBarTest(unittest.TestCase):
+    def _capture(self, tty, action):
+        fake = FakeTTY() if tty else io.StringIO()
+        old = sys.stderr
+        sys.stderr = fake
+        try:
+            action()
+        finally:
+            sys.stderr = old
+        return fake.getvalue()
+
+    def test_silent_when_stderr_is_not_a_tty(self):
+        def action():
+            with keyhunter.ProgressBar(total=100) as pbar:
+                pbar.update(100)
+        self.assertEqual(self._capture(False, action), '')
+
+    def test_key_line_not_overwritten_by_next_render(self):
+        def action():
+            with keyhunter.ProgressBar(total=100) as pbar:
+                pbar.update(100)
+                pbar.clear()
+                sys.stderr.write('KEYLINE\n')
+                pbar.update(100)
+        out = self._capture(True, action)
+        # The bar was erased before the key, and the redraw after the
+        # key starts on a fresh line instead of cutting into it.
+        prefix, rest = out.split('KEYLINE\n')
+        self.assertTrue(prefix.endswith('\r'))
+        self.assertIn('\r' + ' ' * 10, prefix)
+        self.assertTrue(rest.startswith('\r'))
+
+    def test_counters_rendered(self):
+        def action():
+            with keyhunter.ProgressBar(
+                    total=100, counters=lambda: (3, 2, 1)) as pbar:
+                pbar.update(100)
+        self.assertIn('keys: F3 C2 R1', self._capture(True, action))
+
+    def test_find_keys_feeds_counters(self):
+        data = UNCOMPRESSED_MAGIC + PRIV + GENERIC_ANCHOR + b'\x00' * 32
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(data)
+            path = f.name
+        fake = FakeTTY()
+        old = sys.stderr
+        sys.stderr = fake
+        try:
+            find_keys(path)
+        finally:
+            sys.stderr = old
+            os.unlink(path)
+        # 1 confirmed key, 2 rejected WIFs (both forms of the zero scalar).
+        self.assertIn('keys: F3 C1 R2', fake.getvalue())
 
 
 class ParseSizeTest(unittest.TestCase):
