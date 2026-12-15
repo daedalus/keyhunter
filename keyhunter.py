@@ -38,6 +38,13 @@ magiclen = len(magic)
 # same offset.
 generic_magic = b'\x02\x01\x01\x04\x20'
 
+# Prefix of each specific magic before the shared anchor, longest
+# first, so an anchor hit can be attributed to its magic in one pass.
+_magic_prefixes = sorted(
+    ((pattern[:pattern.find(generic_magic)], compressed)
+     for pattern, compressed in magics),
+    key=lambda entry: len(entry[0]), reverse=True)
+
 # Bytes to rewind at a block boundary so a magic/key split across
 # blocks is rescanned whole in the following block. 512 comfortably
 # covers a whole ECPrivateKey record (279 bytes in the largest known
@@ -541,30 +548,28 @@ def find_keys(filename, skip_bytes=0, on_key=None, on_false_positive=None,
                 file_pos += len(data)
                 pbar.update(len(data))
 
-                # look in this block for keys: specific magics first
-                for pattern, compressed in magics:
-                    pos = 0
-                    while True:
-                        pos = data.find(pattern, pos)
-                        if pos == -1:
-                            break
-                        key_offset = pos + len(pattern)
-                        record_candidate(
-                            data, chunk_start, key_offset, compressed,
-                            _find_public_key(data, key_offset + 32))
-                        pos += 1
-
-                # generic fallback for other SEC1 encodings
+                # One pass for the common anchor: every specific magic
+                # ends with it, so this finds every candidate. The
+                # bytes right before the anchor identify the specific
+                # magic (if any), which fixes the compression flag.
+                # Longest prefix first: the legacy magic's prefix ends
+                # with the standalone one.
                 pos = 0
                 while True:
                     pos = data.find(generic_magic, pos)
                     if pos == -1:
                         break
                     key_offset = pos + len(generic_magic)
+                    compressed = None
+                    for prefix, flag in _magic_prefixes:
+                        if data[pos - len(prefix):pos] == prefix:
+                            compressed = flag
+                            break
                     public_key = _find_public_key(data, key_offset + 32)
-                    record_candidate(
-                        data, chunk_start, key_offset,
-                        _compression_from_pubkey(public_key), public_key)
+                    if compressed is None:
+                        compressed = _compression_from_pubkey(public_key)
+                    record_candidate(data, chunk_start, key_offset,
+                                     compressed, public_key)
                     pos += 1
 
                 # are we at the end of the file?
