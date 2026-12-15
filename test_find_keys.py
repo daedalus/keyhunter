@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import keyhunter
 from keyhunter import find_keys
@@ -14,6 +15,7 @@ from keyhunter import find_keys
 PRIV = hashlib.sha256(b"").digest()
 UNCOMPRESSED_WIF = "5KYZdUEo39z3FPrtuX2QbbwGnNP5zTd7yyr2SC1j299sBCnWjss"
 COMPRESSED_WIF = "L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY1"
+BOTH_WIFS = {UNCOMPRESSED_WIF, COMPRESSED_WIF}
 
 LEGACY_MAGIC = b'\x01\x30\x82\x01\x13\x02\x01\x01\x04\x20'
 UNCOMPRESSED_MAGIC = b'\x30\x82\x01\x13\x02\x01\x01\x04\x20'
@@ -65,33 +67,33 @@ def scan_with_reasons(data):
 class FindKeysMagicTest(unittest.TestCase):
     def test_legacy_magic_uncompressed(self):
         data = LEGACY_MAGIC + PRIV + b'\xa0\x81\xa5' + b'\x00' * 165
-        self.assertEqual(scan(data), {UNCOMPRESSED_WIF})
+        self.assertEqual(scan(data), BOTH_WIFS)
 
     def test_standalone_uncompressed(self):
         self.assertEqual(
-            scan(UNCOMPRESSED_MAGIC + PRIV), {UNCOMPRESSED_WIF})
+            scan(UNCOMPRESSED_MAGIC + PRIV), BOTH_WIFS)
 
     def test_standalone_compressed(self):
         self.assertEqual(
-            scan(COMPRESSED_MAGIC + PRIV), {COMPRESSED_WIF})
+            scan(COMPRESSED_MAGIC + PRIV), BOTH_WIFS)
 
     def test_embedded_in_garbage(self):
         data = b'GARBAGE\x00\xff' + UNCOMPRESSED_MAGIC + PRIV
-        self.assertEqual(scan(data), {UNCOMPRESSED_WIF})
+        self.assertEqual(scan(data), BOTH_WIFS)
         data = b'XX' + COMPRESSED_MAGIC + PRIV
-        self.assertEqual(scan(data), {COMPRESSED_WIF})
+        self.assertEqual(scan(data), BOTH_WIFS)
 
     def test_generic_named_curve_uncompressed_pubkey(self):
         pub = keyhunter.derive_public_key(PRIV, False)
         data = (b'\x30\x69' + GENERIC_ANCHOR + PRIV +
                 NAMED_CURVE_PARAMS + pubkey_field(pub))
-        self.assertEqual(scan(data), {UNCOMPRESSED_WIF})
+        self.assertEqual(scan(data), BOTH_WIFS)
 
     def test_generic_named_curve_compressed_pubkey(self):
         pub = keyhunter.derive_public_key(PRIV, True)
         data = (b'\x30\x49' + GENERIC_ANCHOR + PRIV +
                 NAMED_CURVE_PARAMS + pubkey_field(pub))
-        self.assertEqual(scan(data), {COMPRESSED_WIF})
+        self.assertEqual(scan(data), BOTH_WIFS)
 
     def test_generic_anchor_without_pubkey_emits_both_forms(self):
         self.assertEqual(
@@ -114,7 +116,7 @@ class FindKeysMagicTest(unittest.TestCase):
         try:
             keyhunter.readlength = 64
             data = b'\x00' * 50 + UNCOMPRESSED_MAGIC + PRIV + b'\x00' * 100
-            self.assertEqual(scan(data), {UNCOMPRESSED_WIF})
+            self.assertEqual(scan(data), BOTH_WIFS)
         finally:
             keyhunter.readlength = original
 
@@ -144,8 +146,9 @@ class FindKeysMagicTest(unittest.TestCase):
             keyhunter.readlength = original
             os.unlink(path)
 
-        self.assertEqual(keys, {UNCOMPRESSED_WIF})
-        self.assertEqual([k for k, _ in delivered], [UNCOMPRESSED_WIF])
+        self.assertEqual(keys, BOTH_WIFS)
+        self.assertEqual([k for k, _ in delivered],
+                         [UNCOMPRESSED_WIF, COMPRESSED_WIF])
         # The key was reported well before the scan of the file ended.
         self.assertLess(delivered[0][1], len(updates))
 
@@ -182,13 +185,13 @@ class FalsePositiveTest(unittest.TestCase):
         pub = b'\x04' + b'\x11' * 64
         data = GENERIC_ANCHOR + PRIV + pubkey_field(pub)
         self.assertEqual(scan_with_false(data),
-                         (set(), [UNCOMPRESSED_WIF]))
+                         (set(), [UNCOMPRESSED_WIF, COMPRESSED_WIF]))
 
     def test_mismatched_compressed_pubkey(self):
         pub = b'\x03' + b'\x22' * 32
         data = GENERIC_ANCHOR + PRIV + pubkey_field(pub)
         self.assertEqual(scan_with_false(data),
-                         (set(), [COMPRESSED_WIF]))
+                         (set(), [COMPRESSED_WIF, UNCOMPRESSED_WIF]))
 
     def test_zero_scalar_is_false_positive(self):
         keys, false = scan_with_false(GENERIC_ANCHOR + b'\x00' * 32)
@@ -205,7 +208,7 @@ class FalsePositiveTest(unittest.TestCase):
     def test_matching_pubkey_is_not_false_positive(self):
         pub = keyhunter.derive_public_key(PRIV, False)
         data = GENERIC_ANCHOR + PRIV + pubkey_field(pub)
-        self.assertEqual(scan_with_false(data), ({UNCOMPRESSED_WIF}, []))
+        self.assertEqual(scan_with_false(data), (BOTH_WIFS, []))
 
     def test_rejection_reasons(self):
         out_of_range = keyhunter._SECP256K1_N.to_bytes(32, 'big')
@@ -214,7 +217,7 @@ class FalsePositiveTest(unittest.TestCase):
             ['private key out of range'] * 2)
         self.assertEqual(
             scan_with_reasons(GENERIC_ANCHOR + PRIV + pubkey_field(b'\x04' + b'\x11' * 64)),
-            ['public key mismatch'])
+            ['public key mismatch'] * 2)
         self.assertEqual(
             scan_with_reasons(GENERIC_ANCHOR + b'\x01' * 32),
             ['low entropy'] * 2)
@@ -235,14 +238,17 @@ class EntropyTest(unittest.TestCase):
         keys, false = scan_with_false(UNCOMPRESSED_MAGIC + weak)
         self.assertEqual(keys, set())
         self.assertEqual(false,
-                         [keyhunter.private_key_to_wif(weak, False)])
+                         [keyhunter.private_key_to_wif(weak, False),
+                          keyhunter.private_key_to_wif(weak, True)])
 
     def test_low_entropy_key_with_matching_pubkey_is_kept(self):
         weak = b'\x01' * 32
         pub = keyhunter.derive_public_key(weak, False)
         data = GENERIC_ANCHOR + weak + pubkey_field(pub)
         self.assertEqual(
-            scan(data), {keyhunter.private_key_to_wif(weak, False)})
+            scan(data),
+            {keyhunter.private_key_to_wif(weak, False),
+             keyhunter.private_key_to_wif(weak, True)})
 
 
 class MainOutputTest(unittest.TestCase):
@@ -265,7 +271,8 @@ class MainOutputTest(unittest.TestCase):
             with open(out) as f:
                 self.assertNotIn(UNCOMPRESSED_WIF, f.read())
             with open(out + '.false') as f:
-                self.assertEqual(f.read().split(), [UNCOMPRESSED_WIF])
+                self.assertEqual(f.read().split(),
+                                 [UNCOMPRESSED_WIF, COMPRESSED_WIF])
 
 
 class StatsTest(unittest.TestCase):
@@ -293,7 +300,7 @@ class StatsTest(unittest.TestCase):
         self.assertEqual(stats['files'], 1)
         self.assertEqual(stats['bytes'], len(data))
         self.assertEqual(stats['keys'], 1)
-        self.assertEqual(stats['false_positives'], 2)
+        self.assertEqual(stats['false_positives'], 1)
 
     def test_stats_count_scanned_bytes_after_skip(self):
         with tempfile.NamedTemporaryFile(delete=False) as f:
@@ -364,8 +371,74 @@ class ProgressBarTest(unittest.TestCase):
         finally:
             sys.stderr = old
             os.unlink(path)
-        # 1 confirmed key, 2 rejected WIFs (both forms of the zero scalar).
-        self.assertIn('keys: F3 C1 R2', fake.getvalue())
+        # 1 confirmed key, 1 rejected key (the zero scalar).
+        self.assertIn('keys: F2 C1 R1', fake.getvalue())
+
+
+class FlakyReader(io.BytesIO):
+    """A stream whose Nth read fails like a bad sector."""
+
+    def __init__(self, data, fail_on_call):
+        super().__init__(data)
+        self.calls = 0
+        self.fail_on_call = fail_on_call
+
+    def read(self, n=-1):
+        self.calls += 1
+        if self.calls == self.fail_on_call:
+            raise OSError(5, 'Input/output error')
+        return super().read(n)
+
+
+class StreamScanTest(unittest.TestCase):
+    """The read-based path used for devices and non-mmappable sources."""
+
+    def _scan(self, f, total_size, skip=0):
+        found = []
+        with keyhunter.ProgressBar(total=total_size) as pbar:
+            errors = keyhunter._scan_stream(
+                f, total_size, skip,
+                lambda pk, compressed, public_key: found.append(pk),
+                pbar, 512)
+        return found, errors
+
+    def test_key_across_chunk_boundary_found_once(self):
+        data = b'\x00' * 50 + UNCOMPRESSED_MAGIC + PRIV + b'\x00' * 1000
+        old = keyhunter.readlength
+        keyhunter.readlength = 64
+        try:
+            found, errors = self._scan(io.BytesIO(data), len(data))
+        finally:
+            keyhunter.readlength = old
+        self.assertEqual(set(found), {PRIV})
+        self.assertEqual(errors, 0)
+
+    def test_io_error_reports_lba_and_keeps_scanning(self):
+        data = b'\x00' * 1200 + UNCOMPRESSED_MAGIC + PRIV + b'\x00' * 600
+        fake = io.StringIO()
+        old_stderr = sys.stderr
+        old_readlen = keyhunter.readlength
+        sys.stderr = fake
+        keyhunter.readlength = 512
+        try:
+            # First read is fine, the second fails at byte 512 -> LBA 1.
+            found, errors = self._scan(FlakyReader(data, 2), len(data))
+        finally:
+            sys.stderr = old_stderr
+            keyhunter.readlength = old_readlen
+        self.assertEqual(errors, 1)
+        self.assertIn('I/O error at LBA 1', fake.getvalue())
+        self.assertEqual(set(found), {PRIV})
+
+    def test_mmap_failure_falls_back_to_reads(self):
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(UNCOMPRESSED_MAGIC + PRIV)
+            path = f.name
+        try:
+            with mock.patch('mmap.mmap', side_effect=OSError('nope')):
+                self.assertEqual(find_keys(path), BOTH_WIFS)
+        finally:
+            os.unlink(path)
 
 
 class ParseSizeTest(unittest.TestCase):

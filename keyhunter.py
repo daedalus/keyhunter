@@ -7,6 +7,7 @@ import mmap
 import os
 import hashlib
 import re
+import stat
 import time
 import sys
 
@@ -46,6 +47,14 @@ _magic_prefixes = sorted(
     ((pattern[:pattern.find(generic_magic)], compressed)
      for pattern, compressed in magics),
     key=lambda entry: len(entry[0]), reverse=True)
+
+# Bytes kept for the next read when scanning a stream: comfortably
+# covers a whole ECPrivateKey record (279 bytes in the largest known
+# encoding) so a record split across reads is still seen whole.
+_record_margin = 512
+
+# Sector size assumed for LBA numbers when the device doesn't tell us.
+_DEFAULT_SECTOR_SIZE = 512
 
 
 ##### start code from pywallet.py #############
@@ -430,15 +439,156 @@ def parse_size(size_str):
     number, unit = match.groups()
     return int(float(number) * _SIZE_UNITS[unit])
 
+def _sector_size(fd):
+    """Logical sector size for LBA numbers, 512 when unknown."""
+    try:
+        import fcntl
+        import struct
+    except ImportError:
+        return _DEFAULT_SECTOR_SIZE
+    try:
+        # BLKSSZGET: 4Kn drives count 4096-byte LBAs, not 512.
+        return struct.unpack('i', fcntl.ioctl(fd, 0x1268, b'\x00' * 4))[0]
+    except OSError:
+        return _DEFAULT_SECTOR_SIZE
+
+
+def _scan_mmap(data, total_size, skip_bytes, emit_wifs, pbar, sector_size):
+    """Scan an mmapped file or device in windows, one anchor pass each.
+
+    The mapping makes the whole record visible at every anchor, so no
+    block-overlap bookkeeping is needed; `readlength` only paces the
+    progress bar.
+    """
+    pos = skip_bytes
+    window_start = skip_bytes
+    while window_start < total_size:
+        window_end = min(window_start + readlength, total_size)
+        # A match must lie entirely inside the searched slice, so
+        # extend the window by the anchor length to catch anchors
+        # straddling the edge; `pos` keeps it from being processed
+        # twice.
+        search_end = min(window_end + len(generic_magic) - 1, total_size)
+        while True:
+            start = max(pos, window_start)
+            try:
+                anchor = data.find(generic_magic, start, search_end)
+            except OSError as exc:
+                pbar.clear()
+                raise OSError(
+                    f"I/O error near LBA {start // sector_size}: {exc}"
+                ) from exc
+            if anchor == -1:
+                break
+            pos = anchor + 1
+            key_offset = anchor + len(generic_magic)
+            if key_offset + 32 > total_size:
+                # Truncated at EOF: never emit a short, bogus key.
+                continue
+            # The bytes right before the anchor identify the specific
+            # magic (if any), which fixes the compression flag.
+            # Longest prefix first: the legacy magic's prefix ends
+            # with the standalone one.
+            compressed = None
+            for prefix, flag in _magic_prefixes:
+                if data[anchor - len(prefix):anchor] == prefix:
+                    compressed = flag
+                    break
+            public_key = _find_public_key(data, key_offset + 32)
+            if compressed is None:
+                compressed = _compression_from_pubkey(public_key)
+            emit_wifs(data[key_offset:key_offset + 32], compressed,
+                      public_key)
+        pbar.update(window_end - window_start)
+        window_start = window_end
+
+
+def _scan_stream(f, total_size, skip_bytes, emit_wifs, pbar, sector_size):
+    """Scan a source that can't be mmapped (device, pipe) with reads.
+
+    Read errors (bad sectors on a failing drive) are reported with
+    their LBA and skipped over, backing off while the same area keeps
+    failing, so a scan can make it past damage. Returns the number of
+    read errors seen.
+    """
+    offset = skip_bytes
+    if skip_bytes > 0:
+        f.seek(skip_bytes)
+    carry = b''
+    errors = 0
+    retry = sector_size
+
+    def process(data, final):
+        # Unless this is the end of the stream, leave the last
+        # `_record_margin` bytes for the next read so records can't be
+        # cut short; the next call re-reads them with more data.
+        limit = len(data) if final else max(0, len(data) - _record_margin)
+        pos = 0
+        while True:
+            anchor = data.find(generic_magic, pos, limit)
+            if anchor == -1:
+                return
+            pos = anchor + 1
+            key_offset = anchor + len(generic_magic)
+            if key_offset + 32 > len(data):
+                continue  # truncated at EOF
+            compressed = None
+            for prefix, flag in _magic_prefixes:
+                if data[anchor - len(prefix):anchor] == prefix:
+                    compressed = flag
+                    break
+            public_key = _find_public_key(data, key_offset + 32)
+            if compressed is None:
+                compressed = _compression_from_pubkey(public_key)
+            emit_wifs(data[key_offset:key_offset + 32], compressed,
+                      public_key)
+
+    while True:
+        try:
+            chunk = f.read(readlength)
+        except OSError as exc:
+            # The record stream is broken here: flush what we have,
+            # report where it happened, and resume after a growing
+            # skip so one bad patch can't stop the whole scan.
+            process(carry, True)
+            carry = b''
+            pbar.clear()
+            sys.stderr.write(
+                f"error: I/O error at LBA {offset // sector_size} "
+                f"(byte {offset}): {exc}; skipping {_format_bytes(retry)}\n")
+            sys.stderr.flush()
+            errors += 1
+            step = retry
+            retry = min(retry * 2, readlength)
+            offset += step
+            try:
+                f.seek(offset)
+            except OSError:
+                break
+            pbar.update(step)
+            continue
+        if not chunk:
+            process(carry, True)
+            break
+        retry = sector_size
+        data = carry + chunk
+        offset += len(chunk)
+        process(data, len(chunk) < readlength)
+        carry = data[-_record_margin:] if len(chunk) == readlength else b''
+        pbar.update(len(chunk))
+    return errors
+
+
 def find_keys(filename, skip_bytes=0, on_key=None, on_false_positive=None,
               stats=None):
     """Scan `filename` for SEC1 EC private keys.
 
-    Returns the set of WIF keys found. If `on_key` is given, it is
-    called with each WIF as soon as the key is final, so callers can
-    report keys while the scan is still running. Candidates that can't
-    be a real secp256k1 key (scalar out of range, implausibly low
-    Shannon entropy when there is no public key to check, or an
+    Returns the set of WIF keys found, both the compressed and the
+    uncompressed encoding for each private key. If `on_key` is given,
+    it is called with each WIF as soon as the key is final, so callers
+    can report keys while the scan is still running. Candidates that
+    can't be a real secp256k1 key (scalar out of range, implausibly
+    low Shannon entropy when there is no public key to check, or an
     embedded public key that doesn't match the private key) are
     reported to `on_false_positive` instead, along with the reason.
 
@@ -448,18 +598,24 @@ def find_keys(filename, skip_bytes=0, on_key=None, on_false_positive=None,
     # WIFs are tracked separately by verdict: the same 32 bytes can
     # show up once in a corrupt record (false positive) and once in a
     # clean one (real key), and neither report should hide the other.
+    # Both address forms of every key are reported, so the sets hold
+    # pairs of WIFs; the counters below track distinct private keys.
     keys = set()
     false_keys = set()
+    confirmed = set()
+    rejected = set()
 
     def emit_wifs(private_key, compressed, public_key):
         reason = _rejection_reason(private_key, public_key)
-        if compressed is None:
-            # Public-key encoding unknown (no [1] field): the scalar
-            # alone doesn't determine the address form, so emit both.
-            wifs = (private_key_to_wif(private_key, False),
-                    private_key_to_wif(private_key, True))
+        # Always offer both encodings: a key recovered from a damaged
+        # record may have lost the public key that tells wallets which
+        # address form to use. Report the detected form first.
+        uncompressed_wif = private_key_to_wif(private_key, False)
+        compressed_wif = private_key_to_wif(private_key, True)
+        if compressed:
+            wifs = (compressed_wif, uncompressed_wif)
         else:
-            wifs = (private_key_to_wif(private_key, compressed),)
+            wifs = (uncompressed_wif, compressed_wif)
         for wif in wifs:
             if reason is None:
                 if wif not in keys:
@@ -472,86 +628,65 @@ def find_keys(filename, skip_bytes=0, on_key=None, on_false_positive=None,
                 if on_false_positive is not None:
                     pbar.clear()
                     on_false_positive(wif, reason)
+        if reason is None:
+            confirmed.add(private_key)
+            rejected.discard(private_key)
+        elif private_key not in confirmed:
+            rejected.add(private_key)
 
+    errors = 0
     with open(filename, "rb") as f:
         f.seek(0, os.SEEK_END)
         total_size = f.tell()
         f.seek(0)
-        if total_size > 0:
-            data = mmap.mmap(f.fileno(), total_size, access=mmap.ACCESS_READ)
-        else:
-            data = b''
-        try:
-            # Sequential scan: let the kernel read ahead and drop
-            # pages behind us instead of thrashing the page cache.
-            madvise = getattr(data, 'madvise', None)
-            sequential = getattr(mmap, 'MADV_SEQUENTIAL', None)
-            if madvise is not None and sequential is not None:
-                try:
-                    madvise(sequential)
-                except (OSError, ValueError):
-                    pass
+        sector_size = _sector_size(f.fileno())
 
+        # mmap is the fast path, but page faults on bad media surface
+        # as SIGBUS, which can't be turned into an LBA. So it is only
+        # used for regular files; devices (where read errors happen)
+        # go through the read path, which sees them as OSError.
+        data = None
+        if total_size > 0 and stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            try:
+                data = mmap.mmap(f.fileno(), total_size,
+                                 access=mmap.ACCESS_READ)
+            except (OSError, ValueError):
+                data = None
+        try:
             pbar = ProgressBar(
                 total=total_size, desc=f"Scanning {filename}",
                 initial=skip_bytes,
-                counters=lambda: (len(keys) + len(false_keys),
-                                  len(keys), len(false_keys)))
+                counters=lambda: (len(confirmed) + len(rejected),
+                                  len(confirmed), len(rejected)))
             with pbar:
-                # One pass for the common anchor: every specific magic
-                # ends with it, so this finds every candidate.
-                pos = skip_bytes
-                window_start = skip_bytes
-                while window_start < total_size:
-                    window_end = min(window_start + readlength, total_size)
-                    # A match must lie entirely inside the searched
-                    # slice, so extend the window by the anchor length
-                    # to catch anchors straddling the edge; `pos`
-                    # keeps it from being processed twice.
-                    search_end = min(window_end + len(generic_magic) - 1,
-                                     total_size)
-                    while True:
-                        anchor = data.find(generic_magic,
-                                           max(pos, window_start),
-                                           search_end)
-                        if anchor == -1:
-                            break
-                        pos = anchor + 1
-                        key_offset = anchor + len(generic_magic)
-                        if key_offset + 32 > total_size:
-                            # Truncated at EOF: never emit a short,
-                            # bogus key.
-                            continue
-                        # The bytes right before the anchor identify
-                        # the specific magic (if any), which fixes the
-                        # compression flag. Longest prefix first: the
-                        # legacy magic's prefix ends with the
-                        # standalone one.
-                        compressed = None
-                        for prefix, flag in _magic_prefixes:
-                            if data[anchor - len(prefix):anchor] == prefix:
-                                compressed = flag
-                                break
-                        public_key = _find_public_key(data,
-                                                      key_offset + 32)
-                        if compressed is None:
-                            compressed = _compression_from_pubkey(
-                                public_key)
-                        emit_wifs(data[key_offset:key_offset + 32],
-                                  compressed, public_key)
-                    pbar.update(window_end - window_start)
-                    window_start = window_end
+                if data is not None:
+                    # Sequential scan: let the kernel read ahead and
+                    # drop pages behind us instead of thrashing the
+                    # page cache.
+                    madvise = getattr(data, 'madvise', None)
+                    sequential = getattr(mmap, 'MADV_SEQUENTIAL', None)
+                    if madvise is not None and sequential is not None:
+                        try:
+                            madvise(sequential)
+                        except (OSError, ValueError):
+                            pass
+                    _scan_mmap(data, total_size, skip_bytes, emit_wifs,
+                               pbar, sector_size)
+                else:
+                    errors = _scan_stream(f, total_size, skip_bytes,
+                                          emit_wifs, pbar, sector_size)
         finally:
-            if isinstance(data, mmap.mmap):
+            if data is not None:
                 data.close()
 
     if stats is not None:
         stats['files'] = stats.get('files', 0) + 1
         stats['bytes'] = (stats.get('bytes', 0) +
                           max(0, total_size - skip_bytes))
-        stats['keys'] = stats.get('keys', 0) + len(keys)
+        stats['keys'] = stats.get('keys', 0) + len(confirmed)
         stats['false_positives'] = (stats.get('false_positives', 0) +
-                                    len(false_keys))
+                                    len(rejected))
+        stats['errors'] = stats.get('errors', 0) + errors
     return keys
 
 def expand_glob(patterns):
@@ -624,7 +759,9 @@ def main():
               f"{_format_bytes(scanned)} in {_format_duration(elapsed)} "
               f"({_format_bytes(speed)}/s)", file=sys.stderr)
         print(f"Found {stats.get('keys', 0)} key(s) and "
-              f"{stats.get('false_positives', 0)} false positive(s)",
+              f"{stats.get('false_positives', 0)} false positive(s)"
+              + (f", {stats['errors']} I/O error(s)"
+                 if stats.get('errors') else ""),
               file=sys.stderr)
 
 if __name__ == "__main__":

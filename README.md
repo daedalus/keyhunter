@@ -24,7 +24,14 @@ Sizes accept K/M/G/T suffixes (case-insensitive, 1024-based), so
 `1k` is one kilobyte, `1M` one megabyte, `1G` one gigabyte; plain
 byte counts and spaced forms like `100 GB` work too.
 
+Devices are read with buffered I/O so unreadable sectors on a failing
+drive are reported with their LBA (`I/O error at LBA ...`) and skipped
+instead of aborting the scan; regular files are memory-mapped for
+speed.
+
 output should list found private keys in base58 key import format.
+Both the compressed and the uncompressed WIF encoding of every key
+are printed, so either address form can be restored.
 
 bitcoind importprivkey 5K????????????? yay
 
